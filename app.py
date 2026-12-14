@@ -1,7 +1,7 @@
 """
 ERP Matcher - Main Application.
 
-Step 6.1.2 - Privacy Integration and Session Cleanup.
+Phase 11.1 - Integrated VLOOKUP and General Migration.
 
 Responsibilities:
 - Main application navigation.
@@ -74,6 +74,13 @@ from pages.excel_matching import (
     STATE_KEY as MATCHING_STATE_KEY,
 )
 
+from pages import general_migration as general_ui
+from core.general_migration.excel_reader import (
+    MAX_SCANNED_CELLS as GENERAL_MAX_SCANNED_CELLS,
+    MAX_EXPANDED_BYTES as GENERAL_MAX_EXPANDED_BYTES,
+)
+from core.general_migration.models import GeneralMigrationResult
+
 
 # ==========================================================
 # 2. STREAMLIT PAGE CONFIGURATION
@@ -104,9 +111,10 @@ st.set_page_config(
 
 NAVIGATION_ITEMS = (
     "Dashboard",
-    "Excel Data Matching",
+    "VLOOKUP Migration",
+    "General Migration",
     "Data Validation",
-    "Migration History",
+    "Session History",
     "Settings",
     "Help & Guide",
 )
@@ -143,15 +151,19 @@ NAVIGATION_DESCRIPTIONS = {
         "View migration statistics for the current session."
     ),
 
-    "Excel Data Matching": (
+    "VLOOKUP Migration": (
         "Upload, configure, migrate, review and export."
+    ),
+
+    "General Migration": (
+        "Transfer complete source datasets into empty ERPNext templates."
     ),
 
     "Data Validation": (
         "Review current migration validation findings."
     ),
 
-    "Migration History": (
+    "Session History": (
         "View temporary migration activity in this session."
     ),
 
@@ -226,6 +238,8 @@ def initialize_session_state() -> None:
         st.session_state[NAVIGATION_KEY] = (
             DEFAULT_NAVIGATION
         )
+
+    general_ui.initialize_session_state()
 
     existing_stats = st.session_state.get(
         "migration_stats"
@@ -327,9 +341,14 @@ def clear_all_session_data() -> None:
     # Change uploader widget identity so cleared
     # upload controls cannot reuse the old widget keys.
 
+    general_state = st.session_state.get(general_ui.STATE_KEY, {})
+    general_generation = (general_state.get("generation", 0)
+                          if isinstance(general_state, dict) else 0)
+    general_reset_generation = st.session_state.get(general_ui.RESET_GENERATION_KEY, 0)
     next_generation = max(
-        previous_generation,
-        previous_upload_generation,
+        previous_generation, previous_upload_generation,
+        general_generation if type(general_generation) is int else 0,
+        general_reset_generation if type(general_reset_generation) is int else 0,
     ) + 1
 
     # Remove every public session-state key.
@@ -351,6 +370,9 @@ def clear_all_session_data() -> None:
     st.session_state[MATCHING_STATE_KEY] = (
         new_matching_state
     )
+
+    st.session_state[general_ui.RESET_GENERATION_KEY] = next_generation
+    st.session_state[general_ui.STATE_KEY] = general_ui.create_initial_state(next_generation)
 
     # Restore only the minimum application state.
 
@@ -566,7 +588,12 @@ def get_session_data_status() -> dict[str, Any]:
         ))
     )
 
+    general = get_general_session_status()
+    uploaded_workbooks += general["uploaded_workbooks"]
+    loaded_worksheets += general["loaded_worksheets"]
+    upload_bytes += general["uploaded_workbook_bytes"]
     has_working_data = any((
+        general["working_data_detected"],
         uploaded_workbooks > 0,
 
         loaded_worksheets > 0,
@@ -638,6 +665,8 @@ def get_session_data_status() -> dict[str, Any]:
         "working_data_detected":
             has_working_data,
 
+        "general_migration": general,
+
         "session_reset_generation":
             st.session_state.get(
                 SESSION_RESET_GENERATION_KEY,
@@ -649,6 +678,34 @@ def get_session_data_status() -> dict[str, Any]:
 # ==========================================================
 # 11. GLOBAL APPLICATION STYLING
 # ==========================================================
+
+def get_general_session_status() -> dict[str, Any]:
+    """Count General Migration session data without exposing cell values."""
+    state = st.session_state.get(general_ui.STATE_KEY, {})
+    if not isinstance(state, dict):
+        state = {}
+    roles = state.get("roles", {})
+    roles = roles if isinstance(roles, dict) else {}
+    uploads = [r["content"] for r in roles.values()
+               if isinstance(r, dict) and isinstance(r.get("content"), bytes)
+               and r["content"]]
+    inputs = state.get("inputs")
+    loaded = sum(inputs.get(role) is not None for role in general_ui.WORKBOOK_ROLES) if isinstance(inputs, dict) else 0
+    configuration = state.get("configuration", {})
+    selected = isinstance(configuration, dict) and any(
+        configuration.get(k) is not None for k in ("mapping_source_column", "mapping_destination_column"))
+    active = any(state.get(k) is not None for k in (
+        "inputs", "config", "mapping_plan", "result", "import_export", "report_export", "input_signature", "export_signature"))
+    return {
+        "uploaded_workbooks": len(uploads),
+        "uploaded_workbook_bytes": sum(map(len, uploads)),
+        "loaded_worksheets": loaded,
+        "configuration_available": bool(selected),
+        "migration_result_available": state.get("result") is not None,
+        "generated_export_available": state.get("import_export") is not None or state.get("report_export") is not None,
+        "working_data_detected": bool(uploads or loaded or selected or active),
+    }
+
 
 def apply_global_styles() -> None:
     """Apply global application styling."""
@@ -932,12 +989,15 @@ def render_sidebar() -> str:
         )
 
         st.caption(
-            f"Scan limit: "
-            f"{MAX_SCANNED_CELLS:,} cells"
+            f"VLOOKUP scan limit: {MAX_SCANNED_CELLS:,} cells"
         )
 
         st.caption(
-            "Supported files: XLSX, XLSM"
+            f"General scan limit: {GENERAL_MAX_SCANNED_CELLS:,} cells"
+        )
+
+        st.caption(
+            "General destination: XLSX only; other uploads: XLSX, XLSM"
         )
 
         st.divider()
@@ -1218,13 +1278,14 @@ def render_quick_actions() -> None:
         "### Quick actions"
     )
 
-    columns = st.columns(3)
+    columns = st.columns(4)
 
     actions = (
         (
-            "Start Excel matching",
-            "Excel Data Matching",
+            "Open VLOOKUP Migration",
+            "VLOOKUP Migration",
         ),
+        ("Open General Migration", "General Migration"),
 
         (
             "Review validation",
@@ -1233,7 +1294,7 @@ def render_quick_actions() -> None:
 
         (
             "View session history",
-            "Migration History",
+            "Session History",
         ),
     )
 
@@ -1270,7 +1331,7 @@ def render_recent_activity() -> None:
     """Display recent activity from session memory."""
 
     st.markdown(
-        "### Recent session activity"
+        "### Recent VLOOKUP Migration activity"
     )
 
     history = st.session_state.get(
@@ -1323,6 +1384,9 @@ def render_dashboard() -> None:
         "migration history"
     )
 
+    render_quick_actions()
+    st.divider()
+    st.subheader("VLOOKUP Migration — session statistics")
     stats = get_dashboard_statistics()
 
     render_dashboard_metrics(
@@ -1343,10 +1407,19 @@ def render_dashboard() -> None:
 
     st.divider()
 
-    render_quick_actions()
-
+    st.subheader("General Migration — current job")
+    state = st.session_state[general_ui.STATE_KEY]
+    result = state.get("result")
+    if isinstance(result, GeneralMigrationResult):
+        a, b, c, d = st.columns(4)
+        a.metric("Source records", f"{result.total_records:,}")
+        b.metric("Mapped columns", f"{result.mapped_columns}/{result.total_columns}")
+        c.metric("Populated cells", f"{result.populated_cells:,}")
+        d.metric("Integrity checks", f"{result.integrity_report.passed_checks}/{result.integrity_report.total_checks}")
+        st.caption(f"Current job status: {result.status.value}")
+    else:
+        st.info("No processed General Migration job in this session.")
     st.divider()
-
     render_recent_activity()
 
 
@@ -1355,6 +1428,25 @@ def render_dashboard() -> None:
 # ==========================================================
 
 def render_data_validation() -> None:
+    """Keep each engine's validation results separate."""
+    target_tab, general_tab = st.tabs(["VLOOKUP Migration", "General Migration"])
+    with target_tab:
+        render_target_validation()
+    with general_tab:
+        state = st.session_state[general_ui.STATE_KEY]
+        result = state.get("result")
+        if isinstance(result, GeneralMigrationResult):
+            general_ui.render_migration_metrics(result)
+            general_ui.render_result_validation(state, result)
+        elif state.get("mapping_plan") is not None:
+            general_ui.render_blocked_mapping_plan(state)
+        else:
+            st.info("No General Migration validation results available.")
+        st.button("Open General Migration", key="validation_open_general",
+                  on_click=navigate_to, args=("General Migration",))
+
+
+def render_target_validation() -> None:
     """Display current migration validation findings."""
 
     render_page_header(
@@ -1376,13 +1468,13 @@ def render_data_validation() -> None:
         )
 
         st.button(
-            "Go to Excel Data Matching",
+            "Go to VLOOKUP Migration",
 
             key="validation_open_matching",
 
             on_click=navigate_to,
 
-            args=("Excel Data Matching",),
+            args=("VLOOKUP Migration",),
 
             type="primary",
         )
@@ -1559,9 +1651,9 @@ def render_migration_history() -> None:
     """Render current-session migration history."""
 
     render_page_header(
-        "Migration History",
+        "Session History",
 
-        "Review migration activity recorded during "
+        "Review VLOOKUP Migration activity recorded during "
         "the current application session.",
     )
 
@@ -1570,6 +1662,8 @@ def render_migration_history() -> None:
         "No SQLite database or persistent migration "
         "history is used."
     )
+
+    st.caption("General Migration retains only its current job, not a job history. Its audit report is available from the General Migration page.")
 
     history = st.session_state.get(
         "migration_history",
@@ -1603,13 +1697,13 @@ def render_migration_history() -> None:
         )
 
         st.button(
-            "Start Excel matching",
+            "Open VLOOKUP Migration",
 
             key="history_open_matching",
 
             on_click=navigate_to,
 
-            args=("Excel Data Matching",),
+            args=("VLOOKUP Migration",),
 
             type="primary",
         )
@@ -1711,7 +1805,7 @@ def render_application_settings() -> None:
     )
 
     st.markdown(
-        "### Workbook capacity"
+        "### VLOOKUP Migration workbook capacity"
     )
 
     capacity = [
@@ -1763,7 +1857,11 @@ def render_application_settings() -> None:
     )
 
     st.markdown(
-        "### Default matching preferences"
+        "### General Migration workbook capacity"
+    )
+    st.caption(f"Scan limit: {GENERAL_MAX_SCANNED_CELLS:,} cells; expanded input limit: {GENERAL_MAX_EXPANDED_BYTES / 1024**2:,.0f} MB. Output: XLSX only. Existing template data overwrite disabled.")
+    st.markdown(
+        "### Default VLOOKUP Migration matching preferences"
     )
 
     preferences = [
@@ -1919,7 +2017,7 @@ def render_privacy_settings() -> None:
                 "Enabled",
 
             "Observed status":
-                "Matching export interface",
+                "Both migration export interfaces",
         },
 
         {
@@ -2225,7 +2323,20 @@ def render_help_guide() -> None:
     )
 
     st.markdown(
-        "### Standard migration workflow"
+        "### General Migration workflow"
+    )
+    st.markdown("""
+1. Upload old ERP data, an empty ERPNext XLSX template and a column mapping workbook.
+2. Select worksheets, header rows and first data rows.
+3. Select the mapping workbook columns containing source and ERPNext header names.
+4. Click **Confirm & Process Migration**.
+5. Review mappings, warnings and integrity checks.
+6. Click **Generate Verified Excel Files** and download both files.
+""")
+    st.button("Open General Migration", key="help_open_general", on_click=navigate_to, args=("General Migration",))
+    st.divider()
+    st.markdown(
+        "### VLOOKUP Migration workflow"
     )
 
     st.markdown(
@@ -2234,15 +2345,12 @@ def render_help_guide() -> None:
 2. Upload the destination workbook.
 3. Upload the mapping workbook.
 4. Select worksheets and header rows.
-5. Review and confirm workbook inputs.
-6. Select matching and retrieval columns.
-7. Validate and confirm configuration.
-8. Execute migration.
-9. Review matching results and validation findings.
-10. Acknowledge applicable validation warnings.
-11. Generate verified Excel files.
-12. Download the updated destination and audit report.
-13. Clear all session data when finished.
+5. Select matching and retrieval columns.
+6. Click Confirm & Process Migration.
+7. Review matching results and validation findings.
+8. Click Generate Verified Excel Files to acknowledge applicable warnings and generate both files.
+9. Download the updated destination and audit report.
+10. Clear all session data when finished.
 """
     )
 
@@ -2285,10 +2393,10 @@ def render_help_guide() -> None:
     ):
 
         st.write(
-            "The current workflow updates existing "
+            "VLOOKUP Migration updates existing "
             "destination records. A header-only "
             "template without data records is not "
-            "supported by this matching mode."
+            "supported by this matching mode. Use General Migration for empty templates."
         )
 
     with st.expander(
@@ -2369,13 +2477,13 @@ def render_help_guide() -> None:
     st.divider()
 
     st.button(
-        "Open Excel Data Matching",
+        "Open VLOOKUP Migration",
 
         key="help_open_matching",
 
         on_click=navigate_to,
 
-        args=("Excel Data Matching",),
+        args=("VLOOKUP Migration",),
 
         type="primary",
     )
@@ -2424,13 +2532,16 @@ def render_selected_page(
         "Dashboard":
             render_dashboard,
 
-        "Excel Data Matching":
+        "VLOOKUP Migration":
             render_excel_matching,
+
+        "General Migration":
+            general_ui.render_general_migration,
 
         "Data Validation":
             render_data_validation,
 
-        "Migration History":
+        "Session History":
             render_migration_history,
 
         "Settings":
